@@ -1,216 +1,258 @@
-# Import tools for file paths and reproducible random splitting.
 from pathlib import Path
-import random
 
-# Import NumPy and PyTorch.
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Subset
-
-# Import helpers for loading and transforming images.
+from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
 
-# Set the random seed so the split and model initialization are repeatable.
+# Set random seeds for reproducibility.
 SEED = 42
-random.seed(SEED)
 np.random.seed(SEED)
 torch.manual_seed(SEED)
 
-# Use the CPU explicitly my machine is a potato!.
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(SEED)
+    torch.cuda.manual_seed_all(SEED)
+
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+
+# This script uses the CPU.
 device = torch.device("cpu")
 
-# Point to the folder that contains one subfolder per hair class.
-DATA_DIR = Path("data/train")
-
-# Set the batch size requested by the homework.
+# Set the dataset folders, batch size, and data-loader worker count.
+TRAIN_DIR = Path("data/train")
+TEST_DIR = Path("data/test")
 BATCH_SIZE = 20
-
-# Use fewer data-loading processes to keep memory use low.
 NUM_WORKERS = 0
 
 
-# These are the homework's standard image preparation steps.
+# Resize, convert, and normalize images for the first training phase and evaluation.
 base_transform = transforms.Compose([
-    transforms.Resize((200, 200)),  # Make every image the same size.
-    transforms.ToTensor(),          # Convert pixels to a PyTorch tensor.
-    transforms.Normalize(           # Scale RGB channels using ImageNet statistics.
+    transforms.Resize((200, 200)),
+    transforms.ToTensor(),
+    transforms.Normalize(
         mean=[0.485, 0.456, 0.406],
         std=[0.229, 0.224, 0.225],
     ),
 ])
 
-# Add random changes for training images in the second training phase.
+# Apply the homework's random augmentations to training images in phase two.
 augmented_transform = transforms.Compose([
-    transforms.Resize((200, 200)),  # Start from a consistent image size.
-    transforms.RandomRotation(50),  # Rotate by a random angle up to 50 degrees.
-    transforms.RandomResizedCrop(   # Crop and resize a random part of the image.
+    transforms.Resize((200, 200)),
+    transforms.RandomRotation(50),
+    transforms.RandomResizedCrop(
         200, scale=(0.9, 1.0), ratio=(0.9, 1.1)
     ),
-    transforms.RandomHorizontalFlip(),  # Sometimes mirror the image.
-    transforms.ToTensor(),              # Convert the result to a tensor.
-    transforms.Normalize(               # Apply the same channel scaling.
+    transforms.RandomHorizontalFlip(),
+    transforms.ToTensor(),
+    transforms.Normalize(
         mean=[0.485, 0.456, 0.406],
         std=[0.229, 0.224, 0.225],
     ),
 ])
 
 
-# Load image names and labels without loading all image pixels into RAM.
-# ImageFolder expects data/train/class_name/image.jpg for each class.
-base_dataset = datasets.ImageFolder(DATA_DIR, transform=base_transform)
+# Load training and test images with the basic transform.
+train_dataset = datasets.ImageFolder(TRAIN_DIR, transform=base_transform)
+test_dataset = datasets.ImageFolder(TEST_DIR, transform=base_transform)
 
-# Print the folder-to-label mapping so we know which class is label 0 or 1.
-print("Class mapping:", base_dataset.class_to_idx)
-
-# Make a shuffled list of all image indices using the fixed seed.
-indices = torch.randperm(len(base_dataset), generator=torch.Generator().manual_seed(SEED)).tolist()
-
-# Reserve 20% of the images for development and use the rest for training.
-dev_size = int(0.2 * len(indices))
-dev_indices = indices[:dev_size]
-train_indices = indices[dev_size:]
-
-# Load the same image files with augmented transforms for the training subset.
-augmented_dataset = datasets.ImageFolder(DATA_DIR, transform=augmented_transform)
-
-# Build datasets from the chosen indices; the dev subset uses no augmentation.
-train_dataset = Subset(base_dataset, train_indices)
-dev_dataset = Subset(base_dataset, dev_indices)
-augmented_train_dataset = Subset(augmented_dataset, train_indices)
-
-# Create batches; only training data is shuffled.
-train_loader = DataLoader(
-    train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS
+# Load the training images again, this time with augmentation.
+augmented_train_dataset = datasets.ImageFolder(
+    TRAIN_DIR, transform=augmented_transform
 )
-dev_loader = DataLoader(
-    dev_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS
+
+# Show how folder names map to numeric labels.
+print("Training class mapping:", train_dataset.class_to_idx)
+print("Test class mapping:", test_dataset.class_to_idx)
+
+# Verify that the training and test folders use the same label mapping.
+if train_dataset.class_to_idx != test_dataset.class_to_idx:
+    raise ValueError("Training and test folders have different class mappings.")
+
+# Create batches. Shuffle training images, but keep test images in order.
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True,
+    num_workers=NUM_WORKERS,
+)
+test_loader = DataLoader(
+    test_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=False,
+    num_workers=NUM_WORKERS,
 )
 augmented_train_loader = DataLoader(
-    augmented_train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS
+    augmented_train_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True,
+    num_workers=NUM_WORKERS,
 )
 
 
-# Define the CNN required by the homework.
+# Define the CNN.
 class HairCNN(nn.Module):
     def __init__(self):
-        super().__init__()  # Initialize PyTorch's model base class.
+        super().__init__()
 
-        # Convolution: 3 RGB input channels become 32 feature maps.
+        # Convert the 3 RGB channels into 32 feature maps.
         self.conv = nn.Conv2d(
-            in_channels=3, out_channels=32, kernel_size=3, stride=1, padding=0
+            in_channels=3,
+            out_channels=32,
+            kernel_size=3,
+            stride=1,
+            padding=0,
         )
 
-        # Max pooling halves the width and height from 198 to 99.
+        # Halve the feature-map width and height.
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
 
-        # 32 feature maps of 99 by 99 pixels are flattened into one vector.
+        # The convolution and pooling produce 32 feature maps of size 99 by 99.
         self.fc1 = nn.Linear(32 * 99 * 99, 64)
 
-        # One output number (a logit) for binary classification.
+        # Produce one output logit for binary classification.
         self.fc2 = nn.Linear(64, 1)
 
     def forward(self, x):
-        # Apply convolution, ReLU, and max pooling in sequence.
+        # Apply convolution, ReLU activation, and max pooling.
         x = self.pool(torch.relu(self.conv(x)))
 
-        # Flatten each image's feature maps, keeping the batch dimension.
+        # Flatten each image's feature maps into a vector.
         x = torch.flatten(x, start_dim=1)
 
         # Apply the 64-neuron layer and its ReLU activation.
         x = torch.relu(self.fc1(x))
 
-        # Return the output logit; the loss function handles sigmoid internally.
+        # Return a logit; BCEWithLogitsLoss handles sigmoid internally.
         return self.fc2(x)
 
 
-# Create the model on the CPU.
+# Create a fresh model.
 model = HairCNN().to(device)
 
-# BCEWithLogitsLoss is the appropriate loss for one binary output logit.
+# Use binary cross-entropy for the binary output logit.
 criterion = nn.BCEWithLogitsLoss()
 
-# Use the optimizer and settings specified in the homework.
-optimizer = torch.optim.SGD(model.parameters(), lr=0.002, momentum=0.8)
+# Set the optimizer and its homework-specified parameters.
+optimizer = torch.optim.SGD(
+    model.parameters(),
+    lr=0.002,
+    momentum=0.8,
+)
 
-# Count the model parameters and print the result for Question 2.
+# Count and display the model's trainable parameters.
 parameter_count = sum(parameter.numel() for parameter in model.parameters())
 print("Parameters:", parameter_count)
 
 
-# Train for one phase and return loss and accuracy for each epoch.
+# Train for the requested number of epochs and evaluate on the test set.
 def run_epochs(training_loader, number_of_epochs, phase_name):
-    # Store the measurements so we can calculate the homework answers later.
-    history = {"train_loss": [], "train_acc": [], "dev_loss": [], "dev_acc": []}
+    # Keep per-epoch measurements so we can calculate the homework answers.
+    history = {
+        "train_loss": [],
+        "train_acc": [],
+        "test_loss": [],
+        "test_acc": [],
+    }
 
-    # Repeat the training and evaluation process for the requested epochs.
     for epoch in range(number_of_epochs):
-        model.train()  # Enable training behavior.
-        train_loss_sum = 0.0  # Sum loss weighted by batch size.
-        train_correct = 0     # Count correct training predictions.
-        train_total = 0       # Count training examples.
+        # Put the model in training mode.
+        model.train()
 
-        # Process one batch at a time to limit memory use.
+        train_loss_sum = 0.0
+        train_correct = 0
+        train_total = 0
+
+        # Train on one batch at a time to limit memory use.
         for images, labels in training_loader:
-            images = images.to(device)  # Move the batch to the CPU.
-            labels = labels.float().unsqueeze(1).to(device)  # Shape labels as (batch, 1).
+            images = images.to(device)
+            labels = labels.float().unsqueeze(1).to(device)
 
-            optimizer.zero_grad()       # Clear gradients from the prior batch.
-            logits = model(images)      # Compute predictions as raw logits.
-            loss = criterion(logits, labels)  # Compare logits with the correct labels.
-            loss.backward()             # Compute gradients for the model weights.
-            optimizer.step()             # Update the weights.
+            # Clear old gradients, calculate predictions and loss, then update weights.
+            optimizer.zero_grad()
+            logits = model(images)
+            loss = criterion(logits, labels)
+            loss.backward()
+            optimizer.step()
 
-            train_loss_sum += loss.item() * images.size(0)  # Accumulate batch loss.
-            predictions = (torch.sigmoid(logits) >= 0.5).float()  # Convert logits to 0/1.
-            train_correct += (predictions == labels).sum().item()  # Count correct labels.
-            train_total += labels.size(0)  # Count images in this batch.
+            # Accumulate loss and count correct predictions.
+            train_loss_sum += loss.item() * images.size(0)
+            predictions = (torch.sigmoid(logits) > 0.5).float()
+            train_correct += (predictions == labels).sum().item()
+            train_total += labels.size(0)
 
-        # Switch off gradient tracking and evaluate on the held-out dev data.
+        # Switch to evaluation mode and disable gradient calculations.
         model.eval()
-        dev_loss_sum = 0.0
-        dev_correct = 0
-        dev_total = 0
+        test_loss_sum = 0.0
+        test_correct = 0
+        test_total = 0
 
         with torch.no_grad():
-            for images, labels in dev_loader:
+            # Evaluate on the held-out test set.
+            for images, labels in test_loader:
                 images = images.to(device)
                 labels = labels.float().unsqueeze(1).to(device)
 
                 logits = model(images)
                 loss = criterion(logits, labels)
 
-                dev_loss_sum += loss.item() * images.size(0)
-                predictions = (torch.sigmoid(logits) >= 0.5).float()
-                dev_correct += (predictions == labels).sum().item()
-                dev_total += labels.size(0)
+                test_loss_sum += loss.item() * images.size(0)
+                predictions = (torch.sigmoid(logits) > 0.5).float()
+                test_correct += (predictions == labels).sum().item()
+                test_total += labels.size(0)
 
-        # Divide totals by example counts to get average losses and accuracies.
+        # Calculate average loss and accuracy for this epoch.
         train_loss = train_loss_sum / train_total
         train_acc = train_correct / train_total
-        dev_loss = dev_loss_sum / dev_total
-        dev_acc = dev_correct / dev_total
+        test_loss = test_loss_sum / test_total
+        test_acc = test_correct / test_total
 
-        # Save all measurements for later calculations.
+        # Save results for later calculations.
         history["train_loss"].append(train_loss)
         history["train_acc"].append(train_acc)
-        history["dev_loss"].append(dev_loss)
-        history["dev_acc"].append(dev_acc)
+        history["test_loss"].append(test_loss)
+        history["test_acc"].append(test_acc)
 
-        # Print the epoch results so we can follow progress.
+        # Print this epoch's results.
         print(
             f"{phase_name} epoch {epoch + 1}/{number_of_epochs}: "
             f"train loss={train_loss:.4f}, train acc={train_acc:.4f}, "
-            f"dev loss={dev_loss:.4f}, dev acc={dev_acc:.4f}"
+            f"test loss={test_loss:.4f}, test acc={test_acc:.4f}"
         )
 
-    # Give the recorded values back to the caller.
     return history
 
 
-# Run the first 10 epochs using ordinary resized and normalized images.
-first_history = run_epochs(train_loader, 10, "Base")
+# Train the model for the first 10 epochs without augmentation.
+first_history = run_epochs(
+    training_loader=train_loader,
+    number_of_epochs=10,
+    phase_name="Base",
+)
 
-# Run 10 more epochs with augmentation, continuing the same model and optimizer.
-augmented_history = run_epochs(augmented_train_loader, 10, "Augmented")
+# Continued training the same model and optimizer for 10 augmented epochs.
+augmented_history = run_epochs(
+    training_loader=augmented_train_loader,
+    number_of_epochs=10,
+    phase_name="Augmented",
+)
+
+
+# Calculate the requested statistics from the recorded measurements.
+median_train_accuracy = float(np.median(first_history["train_acc"]))
+std_train_loss = float(np.std(first_history["train_loss"]))
+mean_augmented_test_loss = float(np.mean(augmented_history["test_loss"]))
+average_last_five_test_accuracy = float(np.mean(augmented_history["test_acc"][5:10]))
+
+print("\nHomework statistics:")
+print(f"Median first-phase training accuracy: {median_train_accuracy:.4f}")
+print(f"Std. dev. of first-phase training loss: {std_train_loss:.4f}")
+print(f"Mean augmented-phase test loss: {mean_augmented_test_loss:.4f}")
+print(
+    "Average augmented-phase test accuracy, epochs 6–10: "
+    f"{average_last_five_test_accuracy:.4f}"
+)
