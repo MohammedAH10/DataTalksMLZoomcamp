@@ -256,3 +256,21 @@ print(
     "Average augmented-phase test accuracy, epochs 6–10: "
     f"{average_last_five_test_accuracy:.4f}"
 )
+
+
+# Create one sample input with the same shape as a training image.
+example_input = torch.randn(1, 3, 200, 200, device=device)
+
+# Export the model graph and store its weights in an external data file.
+torch.onnx.export(
+    model,
+    example_input,
+    "hair_model.onnx",
+    input_names=["images"],
+    output_names=["logits"],
+    dynamic_axes={
+        "images": {0: "batch_size"},
+        "logits": {0: "batch_size"},
+    },
+    external_data=True,
+)
