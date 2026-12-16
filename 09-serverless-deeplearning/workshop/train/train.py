@@ -7,6 +7,7 @@ from sklearn.feature_extraction import DictVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 
+
 print(f"Pandas -> {pd.__version__}")
 print(f"Sklearn -> {sklearn.__version__}")
 
